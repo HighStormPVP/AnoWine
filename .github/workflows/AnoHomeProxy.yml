@@ -1,0 +1,74 @@
+name: Ano Home Proxy
+
+# Runs scripts/anowine/home-proxy-server.sh, the setup for the owner's own proxy
+# server (Xray VLESS + REALITY + Vision on a Raspberry Pi), on an arm64 Linux
+# runner with systemd, as on the Pi. The script's self-test connects through the
+# server with a client built from the printed link alone.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/anowine/home-proxy-server.sh'
+      - '.github/workflows/AnoHomeProxy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    name: Setup on arm64 Linux
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: ShellCheck
+        run: shellcheck scripts/anowine/home-proxy-server.sh
+
+      - name: First run sets up and self-tests
+        run: sudo bash scripts/anowine/home-proxy-server.sh | tee first.log
+
+      - name: Xray runs as its own user; the files are private
+        run: |
+          set -euo pipefail
+          test "$(ps -o user= -C xray | sort -u)" = xray
+          test "$(sudo stat -c '%U:%G %a' /usr/local/etc/xray/config.json)" = "root:xray 640"
+          test "$(stat -c '%U %a' "$HOME/ano-home-proxy-link.txt")" = "$(id -un) 600"
+          grep -E '^vless://[0-9a-f-]{36}@[0-9.]+:8443\?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www\.microsoft\.com&fp=chrome&pbk=[A-Za-z0-9_-]{43}&sid=[0-9a-f]{16}&type=tcp#Home-Pi$' \
+            "$HOME/ano-home-proxy-link.txt"
+          grep -F 'Self-test OK' first.log
+          grep -F 'Camouflage OK' first.log
+
+      - name: A second run keeps the link
+        run: |
+          set -euo pipefail
+          before="$(cat "$HOME/ano-home-proxy-link.txt")"
+          sudo bash scripts/anowine/home-proxy-server.sh | tee second.log
+          grep -F 'Already set up' second.log
+          test "$(cat "$HOME/ano-home-proxy-link.txt")" = "$before"
+
+      - name: --new-link makes new keys that work
+        run: |
+          set -euo pipefail
+          before="$(cat "$HOME/ano-home-proxy-link.txt")"
+          sudo bash scripts/anowine/home-proxy-server.sh --new-link | tee third.log
+          grep -F 'Self-test OK' third.log
+          test "$(cat "$HOME/ano-home-proxy-link.txt")" != "$before"
+          sudo sh -c 'ls /usr/local/etc/xray/config.json.bak-*'
+
+      - name: A port another program uses is refused
+        run: |
+          set -euo pipefail
+          python3 -m http.server 9443 >/dev/null 2>&1 &
+          sleep 1
+          if sudo PORT=9443 bash scripts/anowine/home-proxy-server.sh --new-link >refused.log 2>&1; then
+            cat refused.log; echo "::error::the script did not refuse a used port"; exit 1
+          fi
+          cat refused.log
+          grep -F 'already used by another program' refused.log
